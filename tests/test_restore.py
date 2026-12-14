@@ -356,6 +356,55 @@ def main():
     check("tool self-installs to ~/bin for next time",
           os.path.isfile(os.path.join(env4["Q2_BIN"], "q2cfg")))
 
+    print("\n=== G: vendor ships CRLF, the printer's copy is LF ===")
+    origin5 = os.path.join(root, "origin5.git")
+    home5 = os.path.join(root, "rd5", "home")
+    cfg5 = os.path.join(root, "rd5", "config")
+    vend = os.path.join(root, "rd5", "vendor")
+    os.makedirs(home5, exist_ok=True)
+    env5 = dict(env, HOME=home5, Q2_CONFIG_DIR=cfg5,
+                Q2_REMOTE="file://" + origin5, Q2_BIN=os.path.join(home5, "bin"))
+
+    def crlf(t):
+        return t.replace("\n", "\r\n")
+
+    v1 = {"printer.cfg": crlf(STOCK_V1), "box.cfg": crlf("[box485]\nbaud: 115200\n")}
+    v2 = {"printer.cfg": crlf(STOCK_V1.replace("hysteresis: 5", "hysteresis: 9")),
+          "box.cfg": crlf("[box485]\nbaud: 115200\naddress_start: 1\n")}
+    sh("git init -q --bare %s" % origin5, env5)
+    os.makedirs(cfg5, exist_ok=True)
+    for n, t in v1.items():                     # vendor v1 -> stock baseline
+        w(os.path.join(vend, n), t)
+    # live: same content, hand-edited to LF, plus his edits and a calibration tail
+    w(os.path.join(cfg5, "printer.cfg"),
+      my_edits(STOCK_V1).replace("\n", "\n") + SAVE_TAIL)
+    w(os.path.join(cfg5, "box.cfg"), "[box485]\nbaud: 115200\n")
+    sh("git init -q -b live . && git remote add origin file://%s" % origin5, env5,
+       cwd=cfg5)
+    sh("%s setup" % TOOL, env5, cwd=cfg5)
+    sh("%s save -m base --push" % TOOL, env5, cwd=cfg5)
+    sh("%s stock-import -v v1 --from %s -y" % (TOOL, vend), env5, cwd=cfg5)
+    check("stock baseline imported from a CRLF vendor tree",
+          "stock/v1" in sh("git tag -l", env5, cwd=cfg5)[1])
+
+    shutil.rmtree(cfg5)                         # firmware overwrites with CRLF files
+    os.makedirs(cfg5)
+    for n, t in v2.items():
+        w(os.path.join(cfg5, n), t)
+    rc, out = sh("%s restore -v v2 -y --no-push --no-restart" % TOOL, env5,
+                 cwd=cfg5, ok=False)
+    print(out.strip()[-800:])
+    txt = r(os.path.join(cfg5, "printer.cfg"))
+    box = r(os.path.join(cfg5, "box.cfg"))
+    check("CRLF-vs-LF merge exits 0 (no phantom conflicts)", rc == 0, "rc=%s" % rc)
+    check("vendor change from v2 applied", "hysteresis: 9" in txt)
+    check("his bed_mesh edit survived", "probe_count: 6,6" in txt)
+    check("SAVE_CONFIG tail kept", "pid_kp = 29.668" in txt)
+    check("no conflict markers", "<<<<<<<" not in txt)
+    check("result keeps his LF style", "\r\n" not in txt)
+    check("box.cfg vendor change applied too",
+          "address_start: 1" in box and "baud: 115200" in box)
+
     print("\n" + ("ALL TESTS PASSED" if not FAILED else
                   "FAILED: " + "; ".join(FAILED)))
     print("workdir: %s" % root)

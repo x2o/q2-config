@@ -202,6 +202,11 @@ reordered comments, so a vendor edit on one of those lines reads as an overlap.
 `git diff --ignore-all-space stock/<ver> live -- printer.cfg` shows what really
 differs.
 
+Line endings are handled for you: the vendor ships `printer.cfg` and `box.cfg` with
+CRLF while a hand-edited copy on the printer is LF, so the merge driver normalises to
+LF before comparing and re-applies your style afterwards. Without that, every line
+would look changed and the whole file would conflict.
+
 ---
 
 ## 7. Optional: keep the printer in sync with GitHub

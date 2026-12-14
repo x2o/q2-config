@@ -41,11 +41,17 @@ import urllib.request
 DEFAULT_REMOTE = "https://github.com/x2o/q2-config.git"
 SAVE_MARK = "#*# <---------------------- SAVE_CONFIG"
 GITATTRS = """\
-# q2cfg: never normalise line endings in Klipper configs (vendor files are CRLF)
+# q2cfg: keep bytes as-is in the repo (vendor files are CRLF, some of yours LF)
 * -text
 
-# printer.cfg holds your edits AND a machine-written SAVE_CONFIG block; merge it
-# with a driver that 3-way merges the body and preserves your calibration tail.
+# Every klipper config file merges through the q2cfg driver, which normalises
+# CRLF/LF before comparing - the vendor ships printer.cfg and box.cfg as CRLF
+# while a hand-edited copy is LF, and without this every line looks changed.
+*.cfg  merge=q2text
+*.conf merge=q2text
+
+# printer.cfg additionally carries a machine-written SAVE_CONFIG block: the
+# driver merges the body and re-appends your calibration tail verbatim.
 printer.cfg merge=q2printer
 
 # State files Klipper rewrites constantly: yours always wins.
@@ -447,6 +453,10 @@ def ensure_plumbing(repo, commit=True):
     git(repo, "config", "merge.q2printer.name",
         "q2 printer.cfg merge (body merge, keep SAVE_CONFIG)", allow_fail=True)
     git(repo, "config", "merge.q2printer.driver",
+        "'%s' %%O %%A %%B %%L %%P" % drv, allow_fail=True)
+    git(repo, "config", "merge.q2text.name",
+        "q2 config merge (EOL-normalised 3-way merge)", allow_fail=True)
+    git(repo, "config", "merge.q2text.driver",
         "'%s' %%O %%A %%B %%L %%P" % drv, allow_fail=True)
     git(repo, "config", "merge.q2state.name", "q2 state file (ours wins)",
         allow_fail=True)
@@ -963,6 +973,16 @@ def merge_driver_main():
     theirs_body, theirs_tail = split_at_save(read(theirs_p))
     tail = ours_tail or theirs_tail
 
+    # The vendor ships printer.cfg and box.cfg with CRLF line endings; a copy
+    # edited by hand on the printer is usually LF. Comparing raw would make every
+    # line differ, so merge LF-normalised text and re-apply your style afterwards.
+    ours_crlf = "\r\n" in ours_body
+
+    def lf(t):
+        return t.replace("\r\n", "\n")
+
+    base_body, ours_body, theirs_body = lf(base_body), lf(ours_body), lf(theirs_body)
+
     tmp = tempfile.mkdtemp(prefix="q2cfg-md-")
     try:
         def w(name, text):
@@ -976,6 +996,8 @@ def merge_driver_main():
                              c, b, t]).returncode
         with open(c, encoding="utf-8", errors="surrogateescape") as f:
             merged = f.read()
+        if ours_crlf:
+            merged = merged.replace("\n", "\r\n")
         with open(ours_p, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(merged + tail)
         if tail:
