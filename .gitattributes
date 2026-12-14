@@ -2,3 +2,5 @@
 
 printer.cfg merge=q2printer
 saved_variables.cfg merge=q2state
+*.cfg  merge=q2text
+*.conf merge=q2text
