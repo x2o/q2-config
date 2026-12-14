@@ -477,10 +477,19 @@ def ensure_plumbing(repo, commit=True):
             git(repo, "commit", "-m", "chore: q2cfg plumbing", allow_fail=True)
 
 
+def default_remote():
+    # Prefer ssh when this machine has its own deploy key: after a firmware wipe
+    # .git is gone too, and an https remote would need a token on the box.
+    key = os.path.expanduser("~/.ssh/id_q2cfg")
+    if os.path.exists(key):
+        return "git@github.com:x2o/q2-config.git"
+    return DEFAULT_REMOTE
+
+
 def ensure_remote(repo, url=None):
     if remote_url(repo):
         return
-    url = url or os.environ.get("Q2_REMOTE", DEFAULT_REMOTE)
+    url = url or os.environ.get("Q2_REMOTE", default_remote())
     git(repo, "remote", "add", "origin", url, allow_fail=True)
     say("-> remote origin = %s" % url)
 
