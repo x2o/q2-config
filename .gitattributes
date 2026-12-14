@@ -1,0 +1,4 @@
+* -text
+
+printer.cfg merge=q2printer
+saved_variables.cfg merge=q2state

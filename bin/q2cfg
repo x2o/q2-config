@@ -1,0 +1,1010 @@
+#!/usr/bin/env python3
+"""q2cfg - git-based config restore for a Qidi Q2 (Klipper + Moonraker).
+
+Model
+-----
+  stock/<version>   pristine vendor files for every firmware release  (the "upstream")
+  live              your config = stock + your customizations
+
+A Qidi firmware update replaces ~/printer_data/config wholesale. After it runs,
+`q2cfg restore` snapshots the freshly installed vendor tree as a new stock/<version>
+commit and 3-way merges it into `live`, so vendor changes flow in and your edits
+stay. The very first run has no merge base, so it adopts your config as-is and
+saves the firmware diff for you to review once.
+
+Subcommands
+-----------
+  setup                 one-time: git identity, merge drivers, .gitattributes
+  preflight             commit + push + mirror + tarball, BEFORE flashing
+  restore [-v VER]      post-update: snapshot vendor tree + merge into live
+  save [-m MSG]         commit the config dir
+  push                  push live + tags to origin
+  status                branches, tags, dirty files
+  stock-import -v VER   record a pristine vendor tree as stock/<VER>
+  diff-stock [-v VER]   show what a firmware release changed
+  doctor                check the plumbing
+
+See docs/RESTORE.md for the runbook.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+DEFAULT_REMOTE = "https://github.com/x2o/q2-config.git"
+SAVE_MARK = "#*# <---------------------- SAVE_CONFIG"
+GITATTRS = """\
+# q2cfg: never normalise line endings in Klipper configs (vendor files are CRLF)
+* -text
+
+# printer.cfg holds your edits AND a machine-written SAVE_CONFIG block; merge it
+# with a driver that 3-way merges the body and preserves your calibration tail.
+printer.cfg merge=q2printer
+
+# State files Klipper rewrites constantly: yours always wins.
+saved_variables.cfg merge=q2state
+"""
+GITIGNORE = """\
+# q2cfg scratch
+.q2cfg/
+"""
+
+
+# --------------------------------------------------------------------------- io
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def die(msg, code=1):
+    say("q2cfg: " + msg)
+    sys.exit(code)
+
+
+def ask_yes(prompt):
+    try:
+        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def run(cmd, cwd=None, quiet=False, check=False):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                       errors="replace")
+    out = (p.stdout or "") + (p.stderr or "")
+    if not quiet and out.strip():
+        print(out.rstrip(), flush=True)
+    if check and p.returncode != 0:
+        die("command failed: %s\n%s" % (" ".join(cmd), out.strip()))
+    return p.returncode, out
+
+
+def git(repo, *args, check=False, quiet=True, allow_fail=False):
+    rc, out = run(["git", "-C", repo] + list(args), check=check, quiet=quiet)
+    if rc != 0 and not (check or allow_fail):
+        die("git %s failed:\n%s" % (" ".join(args), out.strip()))
+    return rc, out
+
+
+# ------------------------------------------------------------------------ paths
+def config_dir():
+    env = os.environ.get("Q2_CONFIG_DIR")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    cand = os.path.expanduser("~/printer_data/config")
+    if os.path.isdir(cand):
+        return cand
+    return os.path.abspath(".")
+
+
+def tool_path():
+    return os.path.abspath(os.path.realpath(__file__))
+
+
+def install_dir():
+    """Where the runnable copy lives - deliberately OUTSIDE the config dir, which a
+    Qidi update wipes."""
+    return os.path.abspath(os.path.expanduser(
+        os.environ.get("Q2_BIN", "~/bin")))
+
+
+def installed_tool():
+    return os.path.join(install_dir(), "q2cfg")
+
+
+def merge_driver_path():
+    env = os.environ.get("Q2_MERGE_DRIVER")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    cand = os.path.join(install_dir(), "q2-merge-printer.cfg")
+    if os.path.exists(cand):
+        return cand
+    here = os.path.dirname(tool_path())
+    cand = os.path.join(here, "q2-merge-printer.cfg")
+    return cand if os.path.exists(cand) else tool_path()
+
+
+def inside_config_dir(path, cfg):
+    try:
+        return os.path.commonpath([os.path.realpath(path),
+                                   os.path.realpath(cfg)]) == os.path.realpath(cfg)
+    except ValueError:
+        return False
+
+
+def install_self(src_cfg=None, quiet=False):
+    """Copy the running tool + merge driver into ~/bin so a firmware wipe of the
+    config dir cannot take the tool with it."""
+    d = install_dir()
+    os.makedirs(d, exist_ok=True)
+    here = os.path.dirname(tool_path())
+    pairs = [(tool_path(), os.path.join(d, "q2cfg")),
+             (os.path.join(here, "q2-merge-printer.cfg"),
+              os.path.join(d, "q2-merge-printer.cfg"))]
+    if src_cfg:                       # prefer the repo's copy: it is the source
+        pairs[0] = (os.path.join(src_cfg, "bin", "q2cfg"), pairs[0][1])
+        pairs[1] = (os.path.join(src_cfg, "bin", "q2-merge-printer.cfg"),
+                    pairs[1][1])
+    done = []
+    for src, dst in pairs:
+        if not os.path.exists(src):
+            continue
+        if os.path.realpath(src) == os.path.realpath(dst):
+            continue
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+        done.append(dst)
+    if done and not quiet:
+        say("-> installed: %s" % ", ".join(done))
+    rcfile = os.path.expanduser("~/.bashrc")
+    if os.path.isfile(rcfile):
+        with open(rcfile, encoding="utf-8", errors="replace") as f:
+            rc = f.read()
+        if ('PATH' not in rc) or (d not in rc):
+            with open(rcfile, "a", encoding="utf-8") as f:
+                f.write('\ncase ":$PATH:" in *":%s:"*) ;; *) PATH="%s:$PATH" ;; esac\n'
+                        % (d, d))
+            if not quiet:
+                say("-> added %s to PATH in ~/.bashrc (re-login or "
+                    "`source ~/.bashrc`)" % d)
+    return done
+
+
+def is_repo(d):
+    return os.path.isdir(os.path.join(d, ".git"))
+
+
+def remote_url(repo):
+    rc, out = git(repo, "remote", "get-url", "origin", allow_fail=True)
+    return out.strip() if rc == 0 else ""
+
+
+def has_commit(repo):
+    rc, _ = git(repo, "rev-parse", "--verify", "HEAD", allow_fail=True)
+    return rc == 0
+
+
+def stock_refs(repo):
+    """Newest-first list of stock/* snapshot tags."""
+    _, out = git(repo, "for-each-ref", "--sort=-creatordate",
+                 "--format=%(refname:short)", "refs/tags/stock/*",
+                 allow_fail=True)
+    return [x.strip() for x in out.splitlines() if x.strip()]
+
+
+def latest_stock(repo):
+    refs = stock_refs(repo)
+    return refs[0] if refs else None
+
+
+# --------------------------------------------------------------------- versions
+def detect_version(cfg):
+    for name in ("version", "VERSION", ".version", "qidi_version"):
+        p = os.path.join(cfg, name)
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    v = f.read().strip().splitlines()[0].strip()
+                if v and len(v) < 60:
+                    return v
+            except (OSError, IndexError):
+                pass
+    return None
+
+
+def norm_version(v):
+    v = re.sub(r"^stock/", "", v.strip())
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", v) or "unknown"
+
+
+# ---------------------------------------------------------------------- copies
+def copy_tree(src, dst, exclude_top=(".git",)):
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        if name in exclude_top:
+            continue
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.islink(s):
+            if os.path.lexists(d):
+                os.remove(d)
+            os.symlink(os.readlink(s), d)
+        elif os.path.isdir(s):
+            if os.path.lexists(d) and not os.path.isdir(d):
+                os.remove(d)
+            shutil.copytree(s, d, symlinks=True, dirs_exist_ok=True)
+        else:
+            shutil.copy2(s, d)
+
+
+def add_missing_files(src, dst, exclude_top=(".git",)):
+    """Copy files from src that dst has no entry for. Returns relative paths."""
+    added = []
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if not (root == src and d in exclude_top)]
+        for name in files:
+            s = os.path.join(root, name)
+            rel = os.path.relpath(s, src)
+            d = os.path.join(dst, rel)
+            if os.path.lexists(d):
+                continue
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            if os.path.islink(s):
+                os.symlink(os.readlink(s), d)
+            else:
+                shutil.copy2(s, d)
+            added.append(rel)
+    return sorted(added)
+
+
+def mirror_tree(src, dst, exclude_top=(".git",)):
+    """Make dst identical to src."""
+    src_names = set(os.listdir(src)) - set(exclude_top)
+    dst_names = set(os.listdir(dst)) - set(exclude_top)
+    for name in dst_names - src_names:
+        p = os.path.join(dst, name)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        else:
+            os.remove(p)
+    copy_tree(src, dst, exclude_top)
+
+
+# -------------------------------------------------------------------- moonraker
+def moonraker_url():
+    return os.environ.get("Q2_MOONRAKER", "http://127.0.0.1:7125").rstrip("/")
+
+
+def http_json(path, method="GET", timeout=8):
+    req = urllib.request.Request(moonraker_url() + path, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def klipper_state():
+    try:
+        return http_json("/printer/info")["result"].get("state", "?")
+    except Exception as e:
+        return "unreachable (%s)" % str(e)[:60]
+
+
+def restart_klipper(wait=60):
+    say("-> restarting Klipper via Moonraker ...")
+    try:
+        http_json("/machine/services/restart?service=klipper", method="POST")
+    except Exception as e:
+        say("   Moonraker restart failed (%s)" % str(e)[:80])
+        say("   try: sudo systemctl restart klipper")
+        return False
+    t0 = time.time()
+    seen = None
+    while time.time() - t0 < wait:
+        time.sleep(2)
+        st = klipper_state()
+        if st == "ready":
+            say("   Klipper is ready.")
+            return True
+        if st == "error" and seen == "error":
+            say("   Klipper is in error state: journalctl -u klipper -n 50")
+            return False
+        seen = st
+    say("   Klipper state after %ss: %s" % (wait, klipper_state()))
+    return False
+
+
+# ------------------------------------------------------------------- local mirror
+def mirror_path():
+    return os.path.abspath(os.path.expanduser(
+        os.environ.get("Q2_MIRROR", "~/q2cfg-mirror.git")))
+
+
+def fetch_all(repo):
+    """Bring origin AND the on-printer mirror into the repo when possible."""
+    rc, out = git(repo, "fetch", "--tags", "--force", "origin", allow_fail=True)
+    if rc != 0:
+        say("   (origin fetch failed: %s)" % out.strip().splitlines()[-1:])
+    m = mirror_path()
+    if os.path.isdir(m):
+        git(repo, "fetch", "--force", m,
+            "+refs/heads/*:refs/remotes/mirror/*", "+refs/tags/*:refs/tags/*",
+            allow_fail=True)
+        say("-> also fetched local mirror %s" % m)
+
+
+def pick_tip(repo):
+    """Newest of origin/live and mirror/live (the mirror survives a wipe and works
+    without GitHub credentials)."""
+    def exists(ref):
+        return git(repo, "rev-parse", "--verify", ref, allow_fail=True)[0] == 0
+    tip = "origin/live" if exists("origin/live") else None
+    if exists("mirror/live"):
+        if tip is None:
+            tip = "mirror/live"
+        elif git(repo, "merge-base", "--is-ancestor", tip, "mirror/live",
+                 allow_fail=True)[0] == 0:
+            tip = "mirror/live"
+    return tip
+
+
+def sync_mirror(repo):
+    m = mirror_path()
+    if not os.path.isdir(m):
+        git(repo, "init", "-q", "--bare", m, allow_fail=True)
+    rc, out = git(repo, "push", "-q", "--force", m, "live", "--tags",
+                  allow_fail=True)
+    if rc == 0:
+        say("-> local mirror updated: %s" % m)
+    else:
+        say("-> local mirror update failed: %s" % out.strip()[-200:])
+
+
+# ---------------------------------------------------------------- plumbing bits
+def ensure_plumbing(repo, commit=True):
+    """Write .gitattributes/.gitignore, configure merge drivers. Idempotent."""
+    ga = os.path.join(repo, ".gitattributes")
+    current = ""
+    if os.path.isfile(ga):
+        with open(ga, encoding="utf-8") as f:
+            current = f.read()
+    new_lines = []
+    for ln in GITATTRS.splitlines():
+        if not ln.strip() or ln.startswith("#"):
+            continue
+        if ln not in current.splitlines():
+            new_lines.append(ln)
+    if new_lines:
+        with open(ga, "a", encoding="utf-8") as f:
+            if current and not current.endswith("\n"):
+                f.write("\n")
+            if not current:
+                f.write("# managed by q2cfg\n")
+            f.write("\n".join(new_lines) + "\n")
+        say("-> .gitattributes updated (%s)" % ", ".join(new_lines))
+
+    gi = os.path.join(repo, ".gitignore")
+    if not os.path.isfile(gi):
+        with open(gi, "w", encoding="utf-8") as f:
+            f.write(GITIGNORE)
+        say("-> .gitignore written")
+
+    drv = merge_driver_path()
+    try:
+        os.chmod(drv, 0o755)
+    except OSError:
+        pass
+    git(repo, "config", "merge.q2printer.name",
+        "q2 printer.cfg merge (body merge, keep SAVE_CONFIG)", allow_fail=True)
+    git(repo, "config", "merge.q2printer.driver",
+        "'%s' %%O %%A %%B %%L %%P" % drv, allow_fail=True)
+    git(repo, "config", "merge.q2state.name", "q2 state file (ours wins)",
+        allow_fail=True)
+    git(repo, "config", "merge.q2state.driver", "true", allow_fail=True)
+    git(repo, "config", "core.autocrlf", "false", allow_fail=True)
+    git(repo, "config", "core.safecrlf", "false", allow_fail=True)
+    _, email = git(repo, "config", "user.email", allow_fail=True)
+    if not email.strip():
+        host = os.uname().nodename
+        git(repo, "config", "user.email", "q2cfg@%s" % host, allow_fail=True)
+        git(repo, "config", "user.name", "q2cfg (%s)" % host, allow_fail=True)
+        say("-> git identity: %s" % ("q2cfg@" + host))
+
+    if commit and is_repo(repo):
+        _, st = git(repo, "status", "--porcelain", allow_fail=True)
+        if any(l[3:] in (".gitattributes", ".gitignore") for l in st.splitlines()):
+            git(repo, "add", ".gitattributes", ".gitignore", allow_fail=True)
+            git(repo, "commit", "-m", "chore: q2cfg plumbing", allow_fail=True)
+
+
+def ensure_remote(repo, url=None):
+    if remote_url(repo):
+        return
+    url = url or os.environ.get("Q2_REMOTE", DEFAULT_REMOTE)
+    git(repo, "remote", "add", "origin", url, allow_fail=True)
+    say("-> remote origin = %s" % url)
+
+
+def cmd_install(a):
+    cfg = config_dir()
+    d = install_dir()
+    say("== q2cfg install ==")
+    say("config dir : %s   (a firmware update wipes this)" % cfg)
+    say("install dir: %s   (survives the update)" % d)
+    done = install_self(src_cfg=cfg if a.from_repo else None)
+    if not done:
+        say("-> already up to date at %s" % d)
+    say("\nrun from anywhere:  %s status" % os.path.join(d, "q2cfg"))
+    if inside_config_dir(tool_path(), cfg):
+        say("\nnote: you are running the copy INSIDE the config dir. After the next\n"
+            "      update run the installed one instead: %s restore"
+            % os.path.join(d, "q2cfg"))
+    return 0
+
+
+# ----------------------------------------------------------------------- setup
+def cmd_setup(a):
+    cfg = config_dir()
+    os.makedirs(cfg, exist_ok=True)
+    say("config dir : %s" % cfg)
+    say("tool       : %s" % tool_path())
+    say("merge drv  : %s" % merge_driver_path())
+    if not is_repo(cfg):
+        say("!! %s is not a git repo yet." % cfg)
+        say("   After the next Qidi update run:  q2cfg restore -v <version>")
+        say("   (or `git init -b live` + `q2cfg setup` if you have a checkout here)")
+    else:
+        ensure_remote(cfg)
+    ensure_plumbing(cfg, commit=is_repo(cfg))
+    if not a.no_install and inside_config_dir(tool_path(), cfg):
+        say("\n-> the tool lives inside %s, which a firmware update wipes." % cfg)
+        install_self(src_cfg=cfg)
+        say("   use  %s restore  after each update" % installed_tool())
+    say("\nnext: q2cfg save -m 'baseline'  [--push]")
+    return 0
+
+
+# ------------------------------------------------------------------------ save
+def cmd_save(a):
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo yet (run `q2cfg restore` after a firmware "
+            "update)" % cfg)
+    ensure_plumbing(cfg, commit=False)
+    _, out = git(cfg, "status", "--porcelain")
+    if not out.strip():
+        say("working tree clean, nothing to commit")
+        return 0
+    git(cfg, "add", "-A")
+    msg = a.message or "snapshot %s" % time.strftime("%Y-%m-%d %H:%M")
+    git(cfg, "commit", "-m", msg, check=True)
+    say("\ncommitted: %s" % msg)
+    sync_mirror(cfg)
+    if a.push:
+        return cmd_push(a)
+    return 0
+
+
+def cmd_push(a):
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo" % cfg)
+    rc, out = git(cfg, "push", "--force", "origin", "live",
+                  "refs/tags/stock/*:refs/tags/stock/*", allow_fail=True)
+    if rc != 0:
+        say("push failed - your work is committed locally and safe.")
+        say("set up write credentials (deploy key) then: q2cfg push")
+        say(out.strip())
+    else:
+        say("pushed live + stock tags to origin")
+    sync_mirror(cfg)
+    return 0 if rc == 0 else 1
+
+
+def cmd_preflight(a):
+    """Run this BEFORE flashing a firmware update."""
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo yet (run `q2cfg setup` / first restore)" % cfg)
+    say("== q2cfg preflight ==")
+    ensure_plumbing(cfg, commit=False)
+    _, dirty = git(cfg, "status", "--porcelain")
+    if dirty.strip():
+        git(cfg, "add", "-A")
+        msg = a.message or "before firmware update %s" % time.strftime("%Y-%m-%d %H:%M")
+        git(cfg, "commit", "-m", msg)
+        say("-> committed: %s" % msg)
+    else:
+        say("-> working tree already clean")
+    sync_mirror(cfg)
+    rc, out = git(cfg, "push", "--force", "origin", "live",
+                  "refs/tags/stock/*:refs/tags/stock/*", allow_fail=True)
+    say("-> pushed to origin" if rc == 0 else
+        "-> push skipped/failed (%s) - mirror has your work"
+        % " | ".join(out.strip().splitlines()[-1:]))
+    if not a.no_tarball:
+        bdir = os.path.expanduser(os.environ.get("Q2_BACKUPS", "~/q2cfg-backups"))
+        os.makedirs(bdir, exist_ok=True)
+        tar = os.path.join(bdir, "config-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
+        p_tar = subprocess.run(["tar", "czf", tar, "--exclude=.git", "-C", cfg, "."],
+                               capture_output=True, text=True)
+        rc, out = p_tar.returncode, (p_tar.stdout or "") + (p_tar.stderr or "")
+        if rc == 0:
+            say("-> tarball: %s (%.1f KB)" % (tar, os.path.getsize(tar) / 1024))
+        else:
+            say("-> tarball failed: %s" % out.strip())
+    say("\nnext: run the Qidi firmware update, then")
+    say("      q2cfg restore -v <new version>")
+    return 0
+
+
+# ---------------------------------------------------------------------- status
+def cmd_status(a):
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo yet" % cfg)
+    say(git(cfg, "status", "-sb")[1].rstrip())
+    say("\nstock snapshots : %s" % (", ".join(stock_refs(cfg)[:8]) or "(none)"))
+    say("remote          : %s" % (remote_url(cfg) or "(none)"))
+    say("klipper         : %s" % klipper_state())
+    say("\nrecent commits:")
+    say(git(cfg, "log", "--oneline", "--decorate", "-8")[1].rstrip())
+    _, dirty = git(cfg, "status", "--porcelain")
+    if dirty.strip():
+        say("\nuncommitted:\n" + dirty.rstrip())
+    return 0
+
+
+# ----------------------------------------------------------------- stock build
+def commit_stock(repo, incoming, version, prev):
+    """Record `incoming` as a commit whose parent is `prev`, branch stock/<version>.
+
+    Built in a throwaway repo then fetched in, so the real repo's worktree is
+    never disturbed.
+    """
+    branch = "stock/" + version
+    tmp = tempfile.mkdtemp(prefix="q2cfg-stock-")
+    try:
+        git(tmp, "init", "-q", "-b", "stock-work")
+        git(tmp, "config", "core.autocrlf", "false")
+        if prev:
+            rc, _ = git(tmp, "fetch", "-q", repo, prev, allow_fail=True)
+            if rc == 0:
+                git(tmp, "reset", "--soft", "FETCH_HEAD")
+            else:
+                say("   (could not fetch %s; recording stock as a new root)" % prev)
+                prev = None
+        mirror_tree(incoming, tmp)
+        git(tmp, "add", "-A")
+        rc, out = git(tmp, "-c", "user.name=q2cfg", "-c",
+                      "user.email=q2cfg@localhost", "commit", "-m",
+                      "stock %s" % version, allow_fail=True)
+        if rc != 0:
+            if "nothing to commit" in out:
+                say("   stock tree identical to %s - nothing new to record" % prev)
+                return prev
+            die("could not commit stock tree:\n" + out.strip())
+        rc, out = git(repo, "fetch", "-q", "--force", tmp,
+                      "stock-work:refs/tags/%s" % branch, allow_fail=True)
+        if rc != 0:
+            die("could not record stock tree:\n" + out.strip())
+        return branch
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_stock_import(a):
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo" % cfg)
+    src = os.path.abspath(os.path.expanduser(a.source)) if a.source else cfg
+    version = norm_version(a.version)
+    prev = latest_stock(cfg)
+    say("-> importing vendor tree from %s as stock/%s (parent: %s)"
+        % (src, version, prev or "none"))
+    if src == cfg and not a.yes:
+        say("!! that is the LIVE config dir - only correct right after a firmware "
+            "update, before restoring your config.")
+        if not ask_yes("continue?"):
+            return 1
+    tag = commit_stock(cfg, src, version, prev)
+    say("-> %s recorded" % tag)
+    if tag and git(cfg, "merge-base", "--is-ancestor", tag, "HEAD",
+                   allow_fail=True)[0] != 0:
+        git(cfg, "merge", "-s", "ours", "--allow-unrelated-histories", "-m",
+            "chore: join stock %s history" % version, tag, allow_fail=True)
+        say("-> histories joined - future updates merge against this snapshot")
+    sync_mirror(cfg)
+    return 0
+
+
+def cmd_diff_stock(a):
+    cfg = config_dir()
+    if not is_repo(cfg):
+        die("%s is not a git repo" % cfg)
+    ref = a.version or latest_stock(cfg)
+    if not ref:
+        die("no stock/* ref yet - the first restore creates one")
+    if not ref.startswith("stock/"):
+        ref = "stock/" + norm_version(ref)
+    say("== firmware %s  vs  your live config ==" % ref)
+    say(git(cfg, "diff", "--stat", "%s" % ref, "live", allow_fail=True)[1].rstrip())
+    say("\n-- printer.cfg (yours vs firmware) --")
+    _, out = git(cfg, "diff", "-U3", "%s:printer.cfg" % ref, "live:printer.cfg",
+                 allow_fail=True)
+    say(out.rstrip() if out.strip() else "(identical)")
+    return 0
+
+
+# --------------------------------------------------------------------- restore
+# Files that are yours by definition: if the firmware also ships/deletes them,
+# your copy wins without asking. printer.cfg is deliberately NOT here.
+USER_OWNED = ("custom_settings.cfg", "MCU_ID.cfg", "saved_variables.cfg")
+USER_OWNED_DIRS = ("klipper-macros-qd/",)
+
+
+def _is_user_owned(path):
+    return path in USER_OWNED or any(path.startswith(d) for d in USER_OWNED_DIRS)
+
+
+def _conflicted(repo):
+    _, out = git(repo, "diff", "--name-only", "--diff-filter=U", allow_fail=True)
+    return [x for x in out.splitlines() if x.strip()]
+
+
+def _resolve_user_owned(repo):
+    kept = []
+    for f in _conflicted(repo):
+        if _is_user_owned(f):
+            git(repo, "checkout", "--ours", "--", f, allow_fail=True)
+            git(repo, "add", "--", f, allow_fail=True)
+            kept.append(f)
+    return kept
+
+
+def cmd_restore(a):
+    cfg = config_dir()
+    version = norm_version(a.version or detect_version(cfg) or
+                           "auto-" + time.strftime("%Y%m%d-%H%M"))
+
+    say("== q2cfg restore ==")
+    say("config dir : %s" % cfg)
+    if inside_config_dir(tool_path(), cfg):
+        say("!! you are running the copy inside the config dir - the firmware wipes\n"
+            "   that. Install it out of the way once:  q2cfg install")
+    say("firmware   : %s" % version)
+    say("klipper    : %s" % klipper_state())
+
+    if not os.path.isdir(cfg):
+        die("config dir %s does not exist" % cfg)
+    entries = [e for e in os.listdir(cfg) if e != ".git"]
+    if not entries:
+        die("config dir is empty - nothing to snapshot. Expected Klipper files "
+            "in %s" % cfg)
+
+    tmp_root = None
+    work = cfg
+    if a.dry_run:
+        tmp_root = tempfile.mkdtemp(prefix="q2cfg-dry-")
+        work = os.path.join(tmp_root, "config")
+        copy_tree(cfg, work)
+        say("-> dry run: working copy at %s, %s untouched" % (work, cfg))
+
+    # 1. snapshot the freshly installed vendor tree before git touches anything
+    inc_root = tempfile.mkdtemp(prefix="q2cfg-inc-")
+    incoming = os.path.join(inc_root, "incoming")
+    copy_tree(cfg, incoming)
+    say("-> snapshotted %d vendor files" %
+        sum(len(f) for _, _, f in os.walk(incoming)))
+
+    # 2. put our repo in place
+    if not is_repo(work):
+        os.makedirs(work, exist_ok=True)
+        git(work, "init", "-q", "-b", "live", check=True)
+        ensure_remote(work)
+    if not has_commit(work):
+        say("-> fetching remote %s" % remote_url(work))
+        fetch_all(work)
+        tip = pick_tip(work)
+        if not tip:
+            die("no live branch found on %s (and no local mirror at %s).\n"
+                "Run `git push origin live` from a machine that has your config, "
+                "or set Q2_REMOTE." % (remote_url(work), mirror_path()))
+        say("-> restoring config from %s" % tip)
+        git(work, "reset", "--hard", tip, check=True)
+        git(work, "checkout", "-f", "-B", "live", tip, check=True)
+
+    ensure_plumbing(work, commit=False)
+
+    # 3. drop vendor leftovers so the worktree is exactly your config
+    _, st = git(work, "status", "--porcelain")
+    leftovers = [l for l in st.splitlines() if l.strip()]
+    if leftovers:
+        say("\nfiles not tracked by your repo (vendor leftovers / new stock files):")
+        for l in leftovers[:40]:
+            say("   " + l)
+        if len(leftovers) > 40:
+            say("   ... and %d more" % (len(leftovers) - 40))
+        if a.dry_run or a.yes or ask_yes(
+                "remove them (already saved in the snapshot above)?"):
+            git(work, "clean", "-fdx", "-e", ".q2cfg/", "-e", ".gitattributes",
+                "-e", ".gitignore")
+        else:
+            die("aborted, nothing was changed")
+
+    # 4. record the vendor tree as stock/<version>
+    prev = latest_stock(work)
+    say("\n-> recording vendor tree as stock/%s (parent: %s)"
+        % (version, prev or "none"))
+    tag = commit_stock(work, incoming, version, prev)
+
+    if not prev:
+        say("\n!! first run: no earlier stock/* snapshot, so there is nothing to")
+        say("   3-way merge against. Your config was restored as-is from origin/live.")
+        diffdir = os.path.join(tmp_root or cfg, ".q2cfg")
+        os.makedirs(diffdir, exist_ok=True)
+        diffout = os.path.join(diffdir, "firmware-%s.diff" % version)
+        _, d = git(work, "diff", "live", tag, allow_fail=True)
+        with open(diffout, "w", encoding="utf-8") as f:
+            f.write(d)
+        say("   firmware-vs-yours diff: %s" % diffout)
+        say("   review printer.cfg in it once; from the NEXT update this is a real")
+        say("   3-way merge and only genuine overlaps conflict.")
+        if not a.dry_run:
+            git(work, "add", "-A", allow_fail=True)
+            git(work, "commit", "-m", "chore: record stock %s baseline" % version,
+                allow_fail=True)
+            # Join the two histories so the NEXT update is a real 3-way merge:
+            # base = this vendor tree, ours = your config.
+            git(work, "merge", "-s", "ours", "--allow-unrelated-histories",
+                "-m", "chore: join stock %s history (adopted)" % version, tag,
+                allow_fail=True)
+            say("   histories joined - from now on an update is a normal merge.")
+            added = add_missing_files(incoming, work)
+            if added:
+                git(work, "add", "-A", allow_fail=True)
+                git(work, "commit", "-m",
+                    "chore: pick up files added by firmware %s" % version,
+                    allow_fail=True)
+                say("   vendor files this release added: %s" % ", ".join(added))
+    else:
+        say("-> merging stock/%s into live ..." % version)
+        rc, out = git(work, "merge", "--no-ff", "-m",
+                      "merge firmware %s" % version, tag, allow_fail=True)
+        if rc != 0:
+            kept = _resolve_user_owned(work)
+            if kept:
+                say("\n-> kept your copy of: %s (vendor version ignored)"
+                    % ", ".join(kept))
+            bad = _conflicted(work)
+            if not bad:
+                say("-> nothing left to resolve, committing the merge")
+                rc2, out2 = git(work, "commit", "--no-edit", allow_fail=True)
+                if rc2 != 0:
+                    git(work, "commit", "-m", "merge firmware %s" % version,
+                        allow_fail=True)
+            else:
+                if not out.strip().startswith("Auto-merging"):
+                    say(out.strip())
+                say("\n!! merge stopped with conflicts:")
+                for f in bad:
+                    say("   %s" % f)
+                say("\nresolve in %s:" % work)
+                for f in bad:
+                    say("   $EDITOR %s        # keep/merge the <<<<<<< hunks" % f)
+                say("   git add -A && git commit --no-edit")
+                say("   q2cfg push && q2cfg doctor")
+                if a.dry_run:
+                    shutil.rmtree(tmp_root, ignore_errors=True)
+                shutil.rmtree(inc_root, ignore_errors=True)
+                return 3
+
+    say("\n== result ==")
+    say(git(work, "log", "--oneline", "--decorate", "-5")[1].rstrip())
+    stat = git(work, "diff", "--stat", "HEAD^", "HEAD", allow_fail=True)[1]
+    if stat.strip():
+        say(stat.rstrip())
+
+    if a.dry_run:
+        say("\n(dry run only - %s untouched)" % cfg)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        shutil.rmtree(inc_root, ignore_errors=True)
+        return 0
+
+    sync_mirror(work)
+    if not a.no_push:
+        rc, out = git(work, "push", "--force", "origin", "live",
+                      "refs/tags/stock/*:refs/tags/stock/*", allow_fail=True)
+        if rc == 0:
+            say("\n-> pushed live + stock tags to origin")
+        else:
+            say("\n-> push failed. The work is committed locally and in %s" %
+                mirror_path())
+            say("   %s" % " | ".join(out.strip().splitlines()[-2:]))
+            say("   fix credentials (deploy key), then: q2cfg push")
+    if not a.no_restart:
+        if not restart_klipper():
+            say("   config merge succeeded but Klipper did not come up ready.")
+    # the repo copy is the source of truth: refresh the out-of-config-dir install
+    if os.path.isfile(os.path.join(work, "bin", "q2cfg")) and \
+            not inside_config_dir(install_dir(), work):
+        install_self(src_cfg=work, quiet=True)
+    shutil.rmtree(inc_root, ignore_errors=True)
+    say("\ndone: stock/%s recorded, live updated." % version)
+    return 0
+
+
+# ---------------------------------------------------------------------- doctor
+def cmd_doctor(a):
+    cfg = config_dir()
+    ok = True
+
+    def check(label, cond, hint=""):
+        nonlocal ok
+        say("  %-38s %s%s" % (label, "OK" if cond else "FAIL",
+                              "" if cond else "   <- " + hint))
+        ok = ok and bool(cond)
+
+    say("q2cfg doctor  (%s)" % cfg)
+    check("python3", sys.version_info >= (3, 6), sys.version.split()[0])
+    check("config dir", os.path.isdir(cfg))
+    check("git repo", is_repo(cfg),
+          "run `q2cfg restore` right after a firmware update")
+    if is_repo(cfg):
+        check("printer.cfg merge driver",
+              bool(git(cfg, "config", "merge.q2printer.driver",
+                       allow_fail=True)[1].strip()), "run `q2cfg setup`")
+        check("state-file merge driver",
+              bool(git(cfg, "config", "merge.q2state.driver",
+                       allow_fail=True)[1].strip()), "run `q2cfg setup`")
+        check("remote origin", bool(remote_url(cfg)), "git remote add origin <url>")
+        check("local mirror", os.path.isdir(mirror_path()),
+              "git init --bare %s" % mirror_path())
+        refs = stock_refs(cfg)
+        check("stock snapshots", bool(refs), ", ".join(refs[:4]))
+        check("on live branch",
+              git(cfg, "rev-parse", "--abbrev-ref", "HEAD",
+                  allow_fail=True)[1].strip() == "live", "git checkout live")
+        _, dirty = git(cfg, "status", "--porcelain")
+        n = len([l for l in dirty.splitlines() if l.strip()])
+        say("  %-38s %s" % ("working tree", "clean" if not n else
+                            "%d changed (commit with `q2cfg save`)" % n))
+    check("Moonraker", not klipper_state().startswith("unreachable"),
+          moonraker_url())
+    pc = os.path.join(cfg, "printer.cfg")
+    if os.path.isfile(pc):
+        with open(pc, encoding="utf-8", errors="replace") as f:
+            txt = f.read()
+        check("custom_settings included", "[include custom_settings.cfg]" in txt)
+        check("KAMP included", "KAMP_Settings.cfg" in txt)
+        check("no conflict markers", "<<<<<<<" not in txt)
+        check("SAVE_CONFIG block present", SAVE_MARK in txt)
+    check("MCU_ID.cfg", os.path.isfile(os.path.join(cfg, "MCU_ID.cfg")))
+    check("saved_variables.cfg", os.path.isfile(os.path.join(cfg,
+                                                            "saved_variables.cfg")))
+    say("\nresult: %s" % ("healthy" if ok else "problems above"))
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------- merge driver (printer)
+def split_at_save(text):
+    i = text.find(SAVE_MARK)
+    return (text, "") if i < 0 else (text[:i], text[i:])
+
+
+def merge_driver_main():
+    """git merge driver:  BASE OURS THEIRS [MARKER] [PATH]"""
+    if len(sys.argv) < 4:
+        die("usage: q2-merge-printer.cfg BASE OURS THEIRS [marker] [path]")
+    base_p, ours_p, theirs_p = sys.argv[1:4]
+    path = sys.argv[5] if len(sys.argv) > 5 else "printer.cfg"
+
+    def read(p):
+        if not p or not os.path.isfile(p):
+            return ""
+        with open(p, encoding="utf-8", errors="surrogateescape") as f:
+            return f.read()
+
+    base_body = split_at_save(read(base_p))[0]
+    ours_body, ours_tail = split_at_save(read(ours_p))
+    theirs_body, theirs_tail = split_at_save(read(theirs_p))
+    tail = ours_tail or theirs_tail
+
+    tmp = tempfile.mkdtemp(prefix="q2cfg-md-")
+    try:
+        def w(name, text):
+            p = os.path.join(tmp, name)
+            with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write(text)
+            return p
+        c, b, t = w("ours", ours_body), w("base", base_body), w("theirs", theirs_body)
+        rc = subprocess.run(["git", "merge-file", "-L", "yours (%s)" % path,
+                             "-L", "stock (base)", "-L", "firmware (new)",
+                             c, b, t]).returncode
+        with open(c, encoding="utf-8", errors="surrogateescape") as f:
+            merged = f.read()
+        with open(ours_p, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(merged + tail)
+        if tail:
+            print("q2cfg[%s]: kept your SAVE_CONFIG block (%d lines) - re-run "
+                  "PID/bed mesh if you want fresh calibration."
+                  % (path, tail.count("\n")), file=sys.stderr)
+        if rc > 0:
+            print("q2cfg[%s]: %d real conflict(s) left as <<<<<<< markers "
+                  "(you and the firmware changed the same lines)."
+                  % (path, rc), file=sys.stderr)
+        return 0 if rc == 0 else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------ main
+def main():
+    if (os.environ.get("Q2CFG_MERGE_DRIVER")
+            or "merge-printer" in os.path.basename(sys.argv[0])):
+        return merge_driver_main()
+
+    p = argparse.ArgumentParser(
+        prog="q2cfg", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("setup", help="one-time git/merge-driver setup")
+    s.add_argument("--no-install", action="store_true",
+                   help="do not copy the tool out of the config dir")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("install",
+                       help="copy the tool to ~/bin (survives a firmware wipe)")
+    s.add_argument("--from-repo", action="store_true",
+                   help="take <config dir>/bin/q2cfg as the source")
+    s.set_defaults(fn=cmd_install)
+
+    s = sub.add_parser("save", help="commit the config dir (run BEFORE updating)")
+    s.add_argument("-m", "--message")
+    s.add_argument("--push", action="store_true")
+    s.set_defaults(fn=cmd_save)
+
+    sub.add_parser("push", help="push live + tags to origin"
+                   ).set_defaults(fn=cmd_push)
+    s = sub.add_parser("preflight", help="commit+push+back up BEFORE an update")
+    s.add_argument("-m", "--message")
+    s.add_argument("--no-tarball", action="store_true")
+    s.set_defaults(fn=cmd_preflight)
+
+    sub.add_parser("status", help="branches, tags, dirty files"
+                   ).set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("stock-import", help="record a pristine vendor tree")
+    s.add_argument("-v", "--version", required=True)
+    s.add_argument("--from", dest="source", help="directory with vendor files")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.set_defaults(fn=cmd_stock_import)
+
+    s = sub.add_parser("diff-stock", help="what a firmware release changed")
+    s.add_argument("-v", "--version")
+    s.set_defaults(fn=cmd_diff_stock)
+
+    s = sub.add_parser("restore", help="post-update: snapshot vendor tree + merge")
+    s.add_argument("-v", "--version", help="firmware version label")
+    s.add_argument("-y", "--yes", action="store_true", help="no prompts")
+    s.add_argument("--dry-run", action="store_true",
+                   help="do it all in a throwaway copy, change nothing")
+    s.add_argument("--no-push", action="store_true")
+    s.add_argument("--no-restart", action="store_true")
+    s.set_defaults(fn=cmd_restore)
+
+    sub.add_parser("doctor", help="check the plumbing").set_defaults(fn=cmd_doctor)
+
+    a = p.parse_args()
+    fn = getattr(a, "fn", None)
+    if not fn:
+        p.print_help()
+        return 1
+    return fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
