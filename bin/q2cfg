@@ -17,6 +17,7 @@ Subcommands
   setup                 one-time: git identity, merge drivers, .gitattributes
   preflight             commit + push + mirror + tarball, BEFORE flashing
   restore [-v VER]      post-update: snapshot vendor tree + merge into live
+  extras                put back user-installed extras (KAMP, fluidd cfg)
   save [-m MSG]         commit the config dir
   push                  push live + tags to origin
   status                branches, tags, dirty files
@@ -200,6 +201,53 @@ def stock_refs(repo):
 def latest_stock(repo):
     refs = stock_refs(repo)
     return refs[0] if refs else None
+
+
+# --------------------------------------------------------- user-installed extras
+# Things q2cfg did not install and the firmware does not ship, but that your
+# printer.cfg depends on. Stored under <config dir>/extras/ so a wipe or a full
+# reimage can put them back. Destination is on the printer, outside the config dir.
+EXTRAS = [
+    ("extras/KAMP/Configuration",
+     "~/Klipper-Adaptive-Meshing-Purging/Configuration"),
+    ("extras/fluidd-config/client.cfg", "~/fluidd-config/client.cfg"),
+]
+
+
+def ensure_extras(cfg, dry_run=False, force=False, quiet=False):
+    """Put back any extra that is missing on this machine. Never overwrites."""
+    done = []
+    for rel, dest in EXTRAS:
+        src = os.path.join(cfg, rel)
+        dst = os.path.expanduser(dest)
+        if not os.path.exists(src):
+            continue
+        if os.path.exists(dst) and not force:
+            if not quiet:
+                say("   %s: present, left alone" % dst)
+            continue
+        if dry_run:
+            say("   would restore %s -> %s" % (rel, dst))
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        done.append(dst)
+        say("   restored %s -> %s" % (rel, dst))
+    return done
+
+
+def cmd_extras(a):
+    cfg = config_dir()
+    if not os.path.isdir(os.path.join(cfg, "extras")):
+        die("no extras/ directory in %s" % cfg)
+    say("== q2cfg extras ==")
+    done = ensure_extras(cfg, dry_run=a.dry_run, force=a.force)
+    if not done and not a.force and not a.dry_run:
+        say("nothing to do - everything already present")
+    return 0
 
 
 # --------------------------------------------------------------------- versions
@@ -824,6 +872,9 @@ def cmd_restore(a):
                 mirror_path())
             say("   %s" % " | ".join(out.strip().splitlines()[-2:]))
             say("   fix credentials (deploy key), then: q2cfg push")
+    ext = ensure_extras(work, quiet=False)
+    if ext:
+        say("-> restored %d user-installed extra(s) the firmware does not ship" % len(ext))
     if not a.no_restart:
         if not restart_klipper():
             say("   config merge succeeded but Klipper did not come up ready.")
@@ -955,6 +1006,12 @@ def main():
     s.add_argument("--no-install", action="store_true",
                    help="do not copy the tool out of the config dir")
     s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("extras",
+                       help="restore user-installed extras (KAMP, fluidd cfg)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true", help="overwrite existing")
+    s.set_defaults(fn=cmd_extras)
 
     s = sub.add_parser("install",
                        help="copy the tool to ~/bin (survives a firmware wipe)")

@@ -244,6 +244,36 @@ q2cfg restore -v <version>          # try again
 
 ---
 
+## 8b. User-installed extras (KAMP, fluidd client cfg)
+
+The firmware package only ships and overwrites its own files. Two things your
+`printer.cfg` can depend on are **user-installed** and would not come back from a
+reimage:
+
+| extra | why it matters |
+| --- | --- |
+| `~/Klipper-Adaptive-Meshing-Purging/Configuration` (incl. `KAMP_Settings.cfg`, `Adaptive_Meshing.cfg`, `Line_Purge.cfg`, `Voron_Purge.cfg`, `Smart_Park.cfg`) | `[include ./KAMP/KAMP_Settings.cfg]` is load-bearing — without it Klipper refuses to start. Yours is modified vs upstream (Qidi-specific tweaks), so a re-clone of KAMP is not equivalent. |
+| `~/fluidd-config/client.cfg` | target of the tracked `fluidd.cfg` symlink (not currently included by `printer.cfg`, kept so the symlink is not dangling) |
+
+Both are stored under `extras/` in this repo and put back automatically:
+
+```bash
+q2cfg extras          # restore whatever is missing, never overwrites
+q2cfg extras --dry-run
+```
+
+`q2cfg restore` runs the same check after every merge, so a full reimage is covered
+by the same one command as a config-wipe.
+
+What the Qidi update itself replaces (from the firmware `.deb` contents):
+`printer.cfg`, `box.cfg`, `crowsnest.conf`, `drying.conf`,
+`klipper-macros-qd/{KAMP_Settings.cfg,gcode_macro.cfg}`, `moonraker.conf`,
+`officiall_filas_list.cfg`, `saved_variables.cfg.bak`, `timelapse.cfg`.
+Yours that it leaves alone: `custom_settings.cfg`, `MCU_ID.cfg`,
+`saved_variables.cfg`, `octoeverywhere*.cfg`, the `KAMP` and `fluidd.cfg` symlinks.
+
+---
+
 ## 9. Command reference
 
 | Command | What it does |
@@ -256,6 +286,7 @@ q2cfg restore -v <version>          # try again
 | `q2cfg push` | push `live` + `stock/*` tags |
 | `q2cfg status` | branch, tags, dirty files, Klipper state |
 | `q2cfg doctor` | verify drivers, refs, includes, `SAVE_CONFIG`, Moonraker |
+| `q2cfg extras` | put back KAMP Configuration + fluidd `client.cfg` if missing |
 | `q2cfg diff-stock [-v VER]` | what a release changed vs your config |
 | `q2cfg stock-import -v VER --from DIR` | record a pristine vendor tree by hand |
 
