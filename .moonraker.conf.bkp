@@ -31,18 +31,3 @@ enable_object_processing = True
 output_path = ~/printer_data/timelapse/
 frame_path = /tmp/timelapse/printer
 
-[update_manager octoeverywhere]
-type = git_repo
-channel = beta
-path = /home/qidi/octoeverywhere
-origin = https://github.com/QuinnDamerell/OctoPrint-OctoEverywhere.git
-env = /home/qidi/octoeverywhere-env/bin/python
-requirements = requirements.txt
-install_script = install.sh
-managed_services = 
-	octoeverywhere
-
-[announcements]
-subscriptions = 
-	octoeverywhere
-
