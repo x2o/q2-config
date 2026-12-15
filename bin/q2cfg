@@ -370,6 +370,38 @@ def restart_klipper(wait=60):
     return False
 
 
+def moonraker_up(timeout=4):
+    try:
+        http_json("/server/info", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def restart_moonraker(wait=90):
+    """Restart Moonraker so the restored moonraker.conf is actually parsed.
+
+    A firmware update leaves Moonraker running on the freshly installed vendor
+    moonraker.conf (no [include]s, no update_manager), and nothing else
+    restarts it after the config restore - Klipper alone gets restarted below.
+    """
+    say("-> restarting Moonraker (systemctl) ...")
+    p = subprocess.run(["sudo", "-n", "systemctl", "restart", "moonraker"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        err = ((p.stderr or p.stdout).strip().splitlines() or ["?"])[-1][:80]
+        say("   restart failed (%s); try: sudo systemctl restart moonraker" % err)
+        return False
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        time.sleep(2)
+        if moonraker_up():
+            say("   Moonraker is back.")
+            return True
+    say("   Moonraker not answering after %ss: journalctl -u moonraker -n 50" % wait)
+    return False
+
+
 # ------------------------------------------------------------------- local mirror
 def mirror_path():
     return os.path.abspath(os.path.expanduser(
@@ -897,6 +929,8 @@ def cmd_restore(a):
     if not a.no_restart:
         if not restart_klipper():
             say("   config merge succeeded but Klipper did not come up ready.")
+        if not restart_moonraker():
+            say("   Moonraker did not come back; its restored moonraker.conf is not loaded yet.")
     # the repo copy is the source of truth: refresh the out-of-config-dir install
     if os.path.isfile(os.path.join(work, "bin", "q2cfg")) and \
             not inside_config_dir(install_dir(), work):

@@ -144,7 +144,9 @@ ssh qidi@<printer-ip> 'q2cfg doctor'
 `preflight` = commit + push + refresh the local mirror + write
 `~/q2cfg-backups/config-<timestamp>.tar.gz`.
 `restore` = snapshot the freshly installed vendor tree as `stock/<version>`, reinstall
-your config, 3-way merge, push, restart Klipper through Moonraker and wait for `ready`.
+your config, 3-way merge, push, restart Klipper through Moonraker and wait for `ready`,
+then restart the `moonraker` service (~20 s) so the restored `moonraker.conf` (its
+`[include]`s and `update_manager` sections) is actually parsed.
 `-v` is optional; it falls back to a `version` file in the config dir, then to a
 timestamp.
 
@@ -286,7 +288,7 @@ Yours that it leaves alone: `custom_settings.cfg`, `MCU_ID.cfg`,
 | `q2cfg install [--from-repo]` | copy tool + merge driver to `~/bin`, put `~/bin` on `PATH` |
 | `q2cfg setup` | one-time: `.gitattributes`, `.gitignore`, merge drivers, git identity; installs itself out of the config dir |
 | `q2cfg preflight` | commit + push + mirror + tarball, before flashing |
-| `q2cfg restore [-v VER]` | after flashing: snapshot vendor tree, merge into `live`, push, restart Klipper |
+| `q2cfg restore [-v VER]` | after flashing: snapshot vendor tree, merge into `live`, push, restart Klipper + Moonraker |
 | `q2cfg save -m MSG [--push]` | commit the config dir |
 | `q2cfg push` | push `live` + `stock/*` tags |
 | `q2cfg status` | branch, tags, dirty files, Klipper state |
